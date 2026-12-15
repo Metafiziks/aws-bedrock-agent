@@ -1,2 +1,4 @@
-numpy>=1.26,<2.0
-scikit-learn>=1.4,<2.0
+# The IsolationForest model is pickled by the training scripts and unpickled in Lambda,
+# so training and serving must install the same scikit-learn. Both use this file.
+numpy>=2.4,<3
+scikit-learn==1.10.0

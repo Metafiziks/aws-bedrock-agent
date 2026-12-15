@@ -21,7 +21,7 @@ RETRIEVAL_FEATURE_NAMES = [
     "retrieval_score_std",      # spread — low std can mean all chunks equally bad
     "retrieval_score_entropy",  # entropy of score distribution (higher = more uniform)
     "chunk_count",              # number of chunks returned
-    "reranker_score_mean",      # mean Vertex AI Ranking score (post-rerank)
+    "reranker_score_mean",      # mean Bedrock Rerank score
     "search_latency_ms",        # wall-clock search time
 ]
 
@@ -82,6 +82,14 @@ def full_features(
         float(latency_ms),
     ], dtype=np.float64)
     return np.concatenate([rf, af])
+
+
+def serving_features(row: dict) -> np.ndarray:
+    """
+    The 6-d vector the Lambda scorer builds at request time, read from a telemetry row.
+    A model must be trained on exactly these features or scoring fails at runtime.
+    """
+    return np.array([float(row.get(name) or 0.0) for name in RETRIEVAL_FEATURE_NAMES], dtype=np.float64)
 
 
 def from_bq_row(row: dict) -> np.ndarray:

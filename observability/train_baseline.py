@@ -23,7 +23,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from observability.isolation_forest import train_and_upload
-from observability.shared.features import from_bq_row as from_row
+from observability.shared.features import serving_features as from_row
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger(__name__)

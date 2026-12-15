@@ -65,7 +65,7 @@ root `terraform/protected` with its own state; the sample deployment is untouche
 
 No static access keys are created. `deploy.sh` fails if any route lacks the JWT authorizer or the function
 has a URL. The sample corpus in `docs/` is never uploaded. The sample CI jobs skip themselves when the
-repository variable `KB_ACCESS_MODE` is `protected`. Sample evals, telemetry, the Bedrock Agent, memory and
+repository variable `KB_ACCESS_MODE` is `protected`. Sample evals, telemetry, the AgentCore agent, memory and
 OpenSearch Serverless are not part of this mode.
 
 ```bash

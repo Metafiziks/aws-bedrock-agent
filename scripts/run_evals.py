@@ -2,7 +2,7 @@
 """
 RAG Agent Evaluation Runner
 ----------------------------
-Evaluates the Bedrock Agent Lambda endpoint against a fixed test suite.
+Evaluates the agent's Lambda endpoint against a fixed test suite.
 
 Metrics:
   keyword_recall   (deterministic) - fraction of expected keywords found in the answer
@@ -43,7 +43,6 @@ coverage.
 
 import argparse
 import json
-import math
 import os
 import re
 import sys
@@ -270,7 +269,11 @@ def build_summary(cases: list[dict]) -> dict:
         ]
         return round(sum(vals) / len(vals), 4) if vals else 0.0
 
-    latencies = [c["latency_ms"] for c in cases if not c.get("skipped")]
+    latencies = [
+        ms
+        for c in cases if not c.get("skipped")
+        for ms in c.get("request_latencies_ms", [c["latency_ms"]])
+    ]
     return {
         "faithfulness":    mean("faithfulness"),
         "answer_relevance": mean("answer_relevance"),
@@ -383,18 +386,26 @@ def load_eval_cases() -> list[dict]:
     return cases
 
 
+def retrieval_telemetry(response_body: dict) -> dict:
+    """The features the Lambda actually scored, so the anomaly model trains on real values."""
+    retrieval = response_body.get("retrieval") or {}
+    return {name: retrieval.get(name) for name in (
+        "retrieval_score_mean",
+        "retrieval_score_std",
+        "retrieval_score_entropy",
+        "chunk_count",
+        "reranker_score_mean",
+        "search_latency_ms",
+    )}
+
+
 def _memory_telemetry(case: dict, result: dict, response_body: dict, latency_ms: float, scores: dict) -> None:
     _log_telemetry_s3({
         "request_id":             str(uuid.uuid4()),
         "case_id":                case["id"],
         "is_baseline":            EVAL_IS_BASELINE,
         "source":                 "eval-memory",
-        "retrieval_score_mean":   0.0,
-        "retrieval_score_std":    0.0,
-        "retrieval_score_entropy": 0.0,
-        "chunk_count":            len(result.get("citations", [])),
-        "reranker_score_mean":    0.0,
-        "search_latency_ms":      latency_ms,
+        **retrieval_telemetry(response_body),
         "answer_length":          len(result.get("answer", "")),
         "citation_count":         len(result.get("citations", [])),
         "hhem_score":             0.0,
@@ -465,6 +476,7 @@ def run_memory_case(case: dict) -> dict:
         end_session=True,
     )
 
+    request_latencies = [first_latency_ms, close_latency_ms]
     best = None
     attempts_run = 0
     for attempt in range(1, max_attempts + 1):
@@ -476,6 +488,7 @@ def run_memory_case(case: dict) -> dict:
             session_id=second_session_id,
             memory_id=memory_id,
         )
+        request_latencies.append(latency_ms)
         scores = {
             "keyword_recall":  score_keyword_recall(answer, expected_keywords),
             "citation_recall": score_citation_recall(citations, expected_sources),
@@ -498,6 +511,8 @@ def run_memory_case(case: dict) -> dict:
         "answer": answer,
         "citations": citations,
         "latency_ms": round(first_latency_ms + close_latency_ms + recall_latency_ms, 1),
+        # latency_ms is the whole conversation; the p95 threshold is per request
+        "request_latencies_ms": [round(ms, 1) for ms in request_latencies],
         "scores": scores,
         "memory_passed": memory_passed,
         "memory": {
@@ -608,22 +623,13 @@ def main():
 
             result["scores"] = scores
 
-            # Build feature vector for telemetry
-            n = max(len(citations), 1)
-            # Use uniform retrieval score for eval path (scores come from Lambda logs)
-            retrieval_mean = 0.5
             request_id = str(uuid.uuid4())
             _log_telemetry_s3({
                 "request_id":             request_id,
                 "case_id":                case["id"],
                 "is_baseline":            EVAL_IS_BASELINE,
                 "source":                 "eval",
-                "retrieval_score_mean":   retrieval_mean,
-                "retrieval_score_std":    0.0,
-                "retrieval_score_entropy": math.log(n),
-                "chunk_count":            n,
-                "reranker_score_mean":    0.0,
-                "search_latency_ms":      latency_ms,
+                **retrieval_telemetry(response_body),
                 "answer_length":          len(answer),
                 "citation_count":         len(citations),
                 "hhem_score":             hhem_score or 0.0,

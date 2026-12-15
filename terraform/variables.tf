@@ -34,19 +34,19 @@ variable "enable_firehose" {
 }
 
 variable "enable_agent_memory" {
-  description = "Enable Bedrock Agents Classic SESSION_SUMMARY memory. When false, Lambda omits memoryId/endSession and existing stateless behavior is preserved."
+  description = "Create an AgentCore Memory with a session-summary strategy. When false, no memory resource exists and nothing is remembered across sessions."
   type        = bool
   default     = false
 }
 
 variable "memory_retention_days" {
-  description = "Number of days Bedrock Agents Classic retains session-summary memory. Valid only when enable_agent_memory is true."
+  description = "Days AgentCore Memory keeps conversation events, and the oldest summary age the agent will recall. Valid only when enable_agent_memory is true."
   type        = number
   default     = 30
 
   validation {
-    condition     = var.memory_retention_days >= 1 && var.memory_retention_days <= 365
-    error_message = "memory_retention_days must be between 1 and 365."
+    condition     = var.memory_retention_days >= 7 && var.memory_retention_days <= 365
+    error_message = "memory_retention_days must be between 7 and 365 (AgentCore Memory limits)."
   }
 }
 

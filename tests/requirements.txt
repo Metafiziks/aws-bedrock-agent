@@ -1,0 +1,5 @@
+# Everything the offline unit tests import
+-r ../src/agent/requirements.txt
+-r ../src/lambda/requirements.txt
+requests
+httpx

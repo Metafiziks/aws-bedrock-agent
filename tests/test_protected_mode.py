@@ -874,7 +874,8 @@ class WiringTests(unittest.TestCase):
     def test_ci_jobs_are_skipped_in_protected_mode(self):
         for path in (".github/workflows/deploy.yml", ".github/workflows/retrain-observability.yml", "workflows/run-evals.yml"):
             text = (ROOT / path).read_text()
-            self.assertIn("if: ${{ vars.KB_ACCESS_MODE != 'protected' }}", text, path)
+            # further conditions may only narrow the job (&&), never widen it (||)
+            self.assertRegex(text, r"if: \$\{\{ vars\.KB_ACCESS_MODE != 'protected'( && [^|}]+)? \}\}", path)
 
     def test_protected_terraform_has_no_public_access_keys_or_open_routes(self):
         text = "".join(p.read_text() for p in (ROOT / "terraform" / "protected").glob("*.tf"))

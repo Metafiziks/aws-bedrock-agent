@@ -44,6 +44,14 @@ def _load_model():
     return _model
 
 
+def preload() -> None:
+    """
+    Load the model during Lambda's init phase, which gets more CPU than a request.
+    Left to the first request, importing scikit-learn took about 12s at 512 MB.
+    """
+    _load_model()
+
+
 def _entropy(scores: list[float]) -> float:
     if not scores or sum(scores) == 0:
         return 0.0

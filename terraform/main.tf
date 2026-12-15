@@ -3,7 +3,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = ">= 5.0"
+      version = ">= 6.75" # AgentCore code deployment and memory strategy resources
     }
     archive = {
       source  = "hashicorp/archive"
@@ -24,11 +24,14 @@ data "aws_caller_identity" "current" {}
 
 locals {
   name = var.env_name
+  # AgentCore names allow letters, digits and underscores only
+  agentcore_name = substr(replace(var.env_name, "-", "_"), 0, 40)
+  agent_model_id = "amazon.nova-lite-v1:0"
   # amazon.rerank-v1:0 is not supported in us-east-1; Cohere Rerank 3.5 is (docs: rerank-supported)
   rerank_model = "cohere.rerank-v3-5:0"
 }
 
-# ── S3 bucket for documents (public read for citation links) ────────────────
+# ── S3 bucket for documents (public read of docs/ for citation links) ───────
 resource "aws_s3_bucket" "docs" {
   bucket        = "${var.account_id}-${local.name}-docs"
   force_destroy = true
@@ -52,7 +55,9 @@ resource "aws_s3_bucket_policy" "docs_public_read" {
       Effect    = "Allow"
       Principal = "*"
       Action    = "s3:GetObject"
-      Resource  = "${aws_s3_bucket.docs.arn}/*"
+      # docs/ only: the same bucket also holds code packages, the anomaly model and
+      # telemetry rows that contain user questions.
+      Resource = "${aws_s3_bucket.docs.arn}/docs/*"
     }]
   })
 }

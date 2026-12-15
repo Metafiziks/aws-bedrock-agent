@@ -1,5 +1,5 @@
 resource "aws_cloudwatch_log_group" "agent" {
-  name              = "/aws/lambda/${var.env_name}-search-agent"
+  name              = "/aws/lambda/${local.name}-invoke"
   retention_in_days = 90
   tags              = { Environment = var.env_name }
 }

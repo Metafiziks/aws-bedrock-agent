@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import os
@@ -6,16 +7,25 @@ import time
 import uuid
 
 import boto3
-import numpy as np
+from botocore.config import Config
+from botocore.exceptions import ClientError
 
 import cloudwatch_sink
 import iforest_scorer
 
-bedrock     = boto3.client("bedrock-agent-runtime", region_name=os.environ.get("AWS_REGION", "us-east-1"))
-bedrock_rt  = boto3.client("bedrock-runtime",       region_name=os.environ.get("AWS_REGION", "us-east-1"))
+iforest_scorer.preload()
 
-AGENT_ID       = os.environ["AGENT_ID"]
-AGENT_ALIAS_ID = os.environ["AGENT_ALIAS_ID"]
+REGION      = os.environ.get("AWS_REGION", "us-east-1")
+# The agent call writes memory, so botocore must not silently repeat it.
+agentcore   = boto3.client(
+    "bedrock-agentcore",
+    region_name=REGION,
+    config=Config(connect_timeout=5, read_timeout=110, retries={"max_attempts": 1, "mode": "standard"}),
+)
+# Rerank is an Agents for Bedrock Runtime operation; bedrock-runtime has no such method.
+reranker    = boto3.client("bedrock-agent-runtime", region_name=REGION)
+
+AGENT_RUNTIME_ARN = os.environ["AGENT_RUNTIME_ARN"]
 # amazon.rerank-v1:0 is not supported in us-east-1 (only ap-northeast-1, ca-central-1, eu-central-1, us-west-2);
 # cohere.rerank-v3-5:0 is. See https://docs.aws.amazon.com/bedrock/latest/userguide/rerank-supported.html
 RERANK_MODEL   = os.environ.get("BEDROCK_RERANK_MODEL", "cohere.rerank-v3-5:0")
@@ -23,18 +33,7 @@ MEMORY_ENABLED = os.environ.get("MEMORY_ENABLED", "false").lower() == "true"
 MEMORY_RETENTION_DAYS = int(os.environ.get("MEMORY_RETENTION_DAYS", "30"))
 MEMORY_DEFAULT_ID_MODE = os.environ.get("MEMORY_DEFAULT_ID_MODE", "explicit").lower()
 
-NOT_FOUND_MESSAGE = (
-    "I couldn't find information about that in the available documentation. "
-    "Please check with your supervisor or try rephrasing your question with "
-    "more specific terms (e.g. include the equipment name)."
-)
-
-_HEDGE_PATTERNS = re.compile(
-    r"(cannot provide|more information|more details|without knowing|"
-    r"please provide|clarif|insufficient|not contain|unable to)",
-    re.IGNORECASE,
-)
-
+# Shape kept from the Classic template so existing clients keep working.
 _BEDROCK_ID_PATTERN = re.compile(r"^[0-9a-zA-Z._:-]+$")
 
 
@@ -76,11 +75,30 @@ def _resolve_memory_id(body: dict, session_id: str) -> tuple[str | None, str]:
     return None, MEMORY_DEFAULT_ID_MODE
 
 
-def _s3_to_https(uri):
-    if not uri or not uri.startswith("s3://"):
-        return uri
-    parts = uri[5:].split("/", 1)
-    return f"https://{parts[0]}.s3.amazonaws.com/{parts[1] if len(parts) > 1 else ''}"
+def _runtime_session_id(session_id: str, memory_id: str | None) -> str:
+    """
+    AgentCore needs a session id of at least 33 characters, and each one gets its own
+    microVM. Including memoryId keeps one actor's live conversation from another's.
+    """
+    return "s-" + hashlib.sha256(f"{session_id}\x00{memory_id or ''}".encode()).hexdigest()
+
+
+def _invoke_agent(payload: dict, runtime_session_id: str, attempts: int = 4) -> dict:
+    for attempt in range(1, attempts + 1):
+        try:
+            response = agentcore.invoke_agent_runtime(
+                agentRuntimeArn=AGENT_RUNTIME_ARN,
+                runtimeSessionId=runtime_session_id,
+                contentType="application/json",
+                accept="application/json",
+                payload=json.dumps(payload).encode(),
+            )
+            return json.loads(response["response"].read())
+        except ClientError as exc:
+            # Raised while a session is still starting or stopping; the request did not run.
+            if exc.response.get("Error", {}).get("Code") != "RetryableConflictException" or attempt == attempts:
+                raise
+            time.sleep(attempt)
 
 
 def _rerank(query: str, text_sources: list[str]) -> list[float]:
@@ -92,7 +110,7 @@ def _rerank(query: str, text_sources: list[str]) -> list[float]:
     if not text_sources:
         return []
     try:
-        response = bedrock_rt.rerank(
+        response = reranker.rerank(
             rerankingConfiguration={
                 "type": "BEDROCK_RERANKING_MODEL",
                 "bedrockRerankingConfiguration": {
@@ -107,7 +125,7 @@ def _rerank(query: str, text_sources: list[str]) -> list[float]:
             queries=[{"type": "TEXT", "textQuery": {"text": query}}],
         )
         scores = [0.0] * len(text_sources)
-        for item in response.get("rerankingResults", []):
+        for item in response.get("results", []):
             idx = item.get("index", 0)
             if 0 <= idx < len(scores):
                 scores[idx] = float(item.get("relevanceScore", 0.0))
@@ -128,63 +146,33 @@ def lambda_handler(event, context):
         return {"statusCode": 400, "body": json.dumps({"error": "message field required"})}
 
     try:
-        session_id = _validate_bedrock_id(body.get("sessionId", str(uuid.uuid4())), "sessionId")
+        session_id = _validate_bedrock_id(body.get("sessionId"), "sessionId") or str(uuid.uuid4())
         memory_id, memory_id_mode = _resolve_memory_id(body, session_id) if MEMORY_ENABLED else (None, "disabled")
     except ValueError as exc:
         return {"statusCode": 400, "body": json.dumps({"error": str(exc)})}
 
     end_session = _coerce_bool(body.get("endSession", False))
-    if MEMORY_ENABLED and end_session and not memory_id:
-        return {
-            "statusCode": 400,
-            "body": json.dumps({"error": "endSession requires memoryId, userId, or MEMORY_DEFAULT_ID_MODE=session"}),
-        }
 
-    # ── Invoke Bedrock Agent ─────────────────────────────────────────────────
+    # ── Invoke the agent on AgentCore Runtime ────────────────────────────────
     search_start = time.monotonic()
-    invoke_args = {
-        "agentId": AGENT_ID,
-        "agentAliasId": AGENT_ALIAS_ID,
-        "sessionId": session_id,
-        "inputText": message,
-    }
-    if MEMORY_ENABLED and memory_id:
-        invoke_args["memoryId"] = memory_id
-        invoke_args["endSession"] = end_session
-
-    response = bedrock.invoke_agent(**invoke_args)
-
-    answer       = ""
-    seen_urls    = []
-    raw_chunks   = []   # (text, url, title)
-    raw_scores   = []   # retrieval relevance from citation metadata
-
-    for evt in response["completion"]:
-        if "chunk" not in evt:
-            continue
-        chunk = evt["chunk"]
-        answer += chunk["bytes"].decode("utf-8")
-
-        for citation in chunk.get("attribution", {}).get("citations", []):
-            for ref in citation.get("retrievedReferences", []):
-                loc     = ref.get("location", {})
-                uri     = loc.get("s3Location", {}).get("uri") or loc.get("uri", "")
-                url     = _s3_to_https(uri)
-                title   = ref.get("metadata", {}).get("title") or uri.rsplit("/", 1)[-1]
-                score   = float(ref.get("score", 0.0))
-                content = ref.get("content", {}).get("text", "")
-                if url and url not in seen_urls:
-                    seen_urls.append(url)
-                    answer += f"\n- [{title}]({url})"
-                raw_chunks.append(content or title)
-                raw_scores.append(score)
-
-    search_latency_ms = (time.monotonic() - search_start) * 1000
-    response_memory_id = (
-        response.get("memoryId")
-        or response.get("ResponseMetadata", {}).get("HTTPHeaders", {}).get("x-amz-bedrock-agent-memory-id")
-        or memory_id
+    result = _invoke_agent(
+        {"message": message, "sessionId": session_id, "memoryId": memory_id, "endSession": end_session},
+        _runtime_session_id(session_id, memory_id),
     )
+    search_latency_ms = (time.monotonic() - search_start) * 1000
+
+    if "answer" not in result:
+        print(f"Agent error: {result.get('error', 'no answer in response')}")
+        return {"statusCode": 502, "body": json.dumps({"error": "agent did not return an answer"})}
+
+    answer = result["answer"]
+    for citation in result.get("citations", []):
+        answer += f"\n- [{citation['title']}]({citation['url']})"
+
+    retrieved  = result.get("retrieved", [])
+    raw_chunks = [r["text"] for r in retrieved]
+    raw_scores = [float(r.get("score", 0.0)) for r in retrieved]
+    memory     = result.get("memory") or {}
 
     # ── Bedrock Rerank: score the retrieved chunks ────────────────────────────
     reranker_scores = _rerank(message, raw_chunks) if raw_chunks else []
@@ -203,17 +191,20 @@ def lambda_handler(event, context):
     std_r   = math.sqrt(sum((s - mean_r) ** 2 for s in rs) / n)
     total   = sum(rs) or 1e-10
     ent_r   = -sum((s / total) * math.log(s / total + 1e-10) for s in rs)
+    reranker_mean = sum(reranker_scores) / len(reranker_scores) if reranker_scores else 0.0
+    retrieval = {
+        "retrieval_score_mean":    mean_r,
+        "retrieval_score_std":     std_r,
+        "retrieval_score_entropy": ent_r,
+        "chunk_count":             n,
+        "reranker_score_mean":     reranker_mean,
+        "search_latency_ms":       search_latency_ms,
+    }
 
     cloudwatch_sink.log_async(
         request_id=request_id,
         query=message,
         source="runtime",
-        search_latency_ms=search_latency_ms,
-        retrieval_score_mean=mean_r,
-        retrieval_score_std=std_r,
-        retrieval_score_entropy=ent_r,
-        chunk_count=n,
-        reranker_score_mean=sum(reranker_scores) / len(reranker_scores) if reranker_scores else 0.0,
         anomaly_score=anomaly_score,
         is_anomaly=is_anomaly,
         memory_enabled=MEMORY_ENABLED,
@@ -221,15 +212,12 @@ def lambda_handler(event, context):
         memory_id_mode=memory_id_mode,
         memory_session_ended=end_session if memory_id else False,
         memory_retention_days=MEMORY_RETENTION_DAYS if MEMORY_ENABLED else None,
-        memory_read_count=1 if memory_id and not end_session else 0,
-        memory_write_count=1 if memory_id and end_session else 0,
-        memory_summary_count=1 if memory_id and end_session else 0,
-        memory_latency_ms=search_latency_ms if memory_id else None,
+        memory_read_count=1 if memory_id else 0,
+        memory_write_count=1 if memory.get("saved") else 0,
+        memory_summary_count=int(memory.get("recalled") or 0),
+        memory_latency_ms=memory.get("latencyMs"),
+        **retrieval,
     )
-
-    # ── Defense-in-depth fallback ─────────────────────────────────────────────
-    if not seen_urls and _HEDGE_PATTERNS.search(answer):
-        answer = NOT_FOUND_MESSAGE
 
     return {
         "statusCode": 200,
@@ -238,7 +226,8 @@ def lambda_handler(event, context):
             "answer": answer,
             "sessionId": session_id,
             "memoryEnabled": MEMORY_ENABLED,
-            "memoryId": response_memory_id if MEMORY_ENABLED else None,
-            "endSession": end_session if MEMORY_ENABLED else False,
+            "memoryId": memory_id if MEMORY_ENABLED else None,
+            "endSession": end_session,
+            "retrieval": {**retrieval, "anomaly_score": anomaly_score, "is_anomaly": is_anomaly},
         }),
     }
