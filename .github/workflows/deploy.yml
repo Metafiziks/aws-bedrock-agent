@@ -11,10 +11,23 @@ permissions:
 
 jobs:
   deploy:
-    if: ${{ vars.KB_ACCESS_MODE != 'protected' }}
+    # Skipped until provision.sh has set AGENT_RUNTIME_ID for this repository
+    if: ${{ vars.KB_ACCESS_MODE != 'protected' && vars.AGENT_RUNTIME_ID != '' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Lambda and agent packages
+        run: |
+          bash scripts/build_packages.sh
+          (cd terraform/lambda_build && zip -qr ../lambda.zip .)
+          (cd terraform/agent_build && zip -qr ../agent.zip .)
+          pip install -q boto3==1.45.0
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
@@ -45,9 +58,20 @@ jobs:
             sleep 10
           done
 
+      - name: Deploy agent to AgentCore Runtime
+        run: |
+          KEY="agent/${GITHUB_SHA}.zip"
+          aws s3 cp terraform/agent.zip "s3://${{ secrets.DOCS_BUCKET }}/${KEY}"
+          python3 scripts/update_agent_runtime.py \
+            --runtime-id "${{ vars.AGENT_RUNTIME_ID }}" \
+            --bucket "${{ secrets.DOCS_BUCKET }}" \
+            --key "${KEY}"
+
       - name: Update Lambda function
         run: |
-          zip -j lambda.zip src/lambda/handler.py
+          aws s3 cp terraform/lambda.zip s3://${{ secrets.DOCS_BUCKET }}/lambda/invoke.zip
           aws lambda update-function-code \
             --function-name ${{ vars.ENV_NAME }}-invoke \
-            --zip-file fileb://lambda.zip
+            --s3-bucket ${{ secrets.DOCS_BUCKET }} \
+            --s3-key lambda/invoke.zip
+          aws lambda wait function-updated --function-name ${{ vars.ENV_NAME }}-invoke

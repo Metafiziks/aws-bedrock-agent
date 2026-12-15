@@ -30,7 +30,7 @@ def _pipeline():
     )
 
 
-def score_hallucination(question: str, answer: str) -> float:
+def score_hallucination(question: str, answer: str) -> float | None:
     """
     Returns hallucination probability in [0.0, 1.0].
       0.0 → answer is consistent with the question/context (not hallucinated)
@@ -40,7 +40,8 @@ def score_hallucination(question: str, answer: str) -> float:
       'consistent'   — answer is grounded  → hallucination_prob = 1 - score
       'hallucinated' — answer is fabricated → hallucination_prob = score
 
-    Returns 1.0 on empty or error.
+    Returns 1.0 for an empty answer, and None when the model cannot run, so that a
+    placeholder is never reported as a measured score.
     """
     if not answer or not answer.strip():
         return 1.0
@@ -52,11 +53,11 @@ def score_hallucination(question: str, answer: str) -> float:
         return (1.0 - conf) if label == "consistent" else conf
     except Exception as exc:
         logger.warning("HHEM scoring failed: %s", exc)
-        return 0.5  # neutral fallback
+        return None
 
 
 class HHEMScorer:
     """Thin class wrapper so run_evals.py can do `HHEMScorer().score(...)`."""
 
-    def score(self, question: str, answer: str) -> float:
+    def score(self, question: str, answer: str) -> float | None:
         return score_hallucination(question, answer)

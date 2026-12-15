@@ -14,12 +14,12 @@ output "data_source_id" {
   value = aws_bedrockagent_data_source.docs.data_source_id
 }
 
-output "agent_id" {
-  value = aws_bedrockagent_agent.search.agent_id
+output "agent_runtime_arn" {
+  value = aws_bedrockagentcore_agent_runtime.search.agent_runtime_arn
 }
 
-output "agent_alias_id" {
-  value = aws_bedrockagent_agent_alias.live.agent_alias_id
+output "agent_runtime_id" {
+  value = aws_bedrockagentcore_agent_runtime.search.agent_runtime_id
 }
 
 output "lambda_url" {
@@ -46,13 +46,18 @@ output "s3_telemetry_prefix" {
 }
 
 output "memory_enabled" {
-  description = "Whether Bedrock Agents Classic SESSION_SUMMARY memory is enabled"
+  description = "Whether AgentCore session-summary memory is enabled"
   value       = var.enable_agent_memory
 }
 
 output "memory_retention_days" {
-  description = "Bedrock Agents Classic memory retention period in days"
+  description = "Memory retention period in days"
   value       = var.memory_retention_days
+}
+
+output "agentcore_memory_id" {
+  description = "AgentCore Memory ID, empty when memory is disabled"
+  value       = var.enable_agent_memory ? aws_bedrockagentcore_memory.session[0].id : ""
 }
 
 output "memory_default_id_mode" {

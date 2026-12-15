@@ -22,6 +22,8 @@ src/lambda/function.zip
 terraform/lambda.zip
 eval_results.json
 terraform/lambda_build/
+terraform/agent.zip
+terraform/agent_build/
 
 # Protected mode
 .protected-state

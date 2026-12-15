@@ -1,6 +1,11 @@
 # aws-bedrock-agent
 
-A Terraform template that deploys an **Amazon Bedrock Agent** backed by your own document corpus using **Bedrock Knowledge Bases** (RAG). Ask questions in natural language — the agent synthesizes answers and cites source files with direct S3 links. Includes optional **Bedrock Agents Classic session-summary memory** for scoped user/session continuity, a built-in **automated evaluation suite** that scores every deployment on faithfulness, answer relevance, citation accuracy, latency, and memory recall, plus an **ML observability layer** with Bedrock Rerank, IsolationForest anomaly detection, and HHEM hallucination scoring that auto-trains from each deployment.
+A Terraform template that deploys a **RAG agent on Amazon Bedrock AgentCore**, backed by your own document corpus in **Bedrock Knowledge Bases**. Ask questions in natural language: the agent answers from retrieved passages and cites source files with direct S3 links. Includes optional **AgentCore Memory** session summaries, an **automated evaluation suite** that scores a deployment on faithfulness, answer relevance, citation accuracy, latency and memory recall, and an **ML observability layer** with Bedrock Rerank, IsolationForest anomaly detection and HHEM hallucination scoring.
+
+> It no longer uses Bedrock Agents Classic, which AWS
+> [closed to accounts without prior usage](https://docs.aws.amazon.com/bedrock/latest/userguide/agents-classic-maintenance-mode.html)
+> on July 30, 2026. The AgentCore version has been deployed and tested once on a real AWS account; see
+> [Verification status](#verification-status) for what that did and did not cover.
 
 ```bash
 $ curl -X POST https://<lambda-url> \
@@ -16,15 +21,62 @@ $ curl -X POST https://<lambda-url> \
 }
 ```
 
+## Verification status
+
+One live test on December 14, 2026 (us-east-1, memory enabled, an account with earlier Bedrock use, administrator
+credentials), followed by teardown.
+
+**Final eval run, 12 document cases and 1 memory case, starting from a cold Lambda:**
+
+| Metric | Result | Threshold |
+|---|---:|---:|
+| Faithfulness (Nova Pro judge) | 0.88 | ≥ 0.70 |
+| Answer relevance | 0.98 | ≥ 0.75 |
+| Citation recall | 1.00 | ≥ 0.60 |
+| Keyword recall | 0.88 | ≥ 0.65 |
+| p95 latency | 4955 ms | ≤ 8000 ms |
+
+Read these as a smoke test on six short documents. The questions are generated from those documents, and the
+judge sees only the cited file names, not their text, so its faithfulness score is weak evidence.
+HHEM was not measured.
+
+The latency pass is narrow. The slowest of the 17 requests was the cold one at 8118 ms, over the limit; this
+p95 calculation leaves it out. Two earlier runs that day failed the gate (8397 and 8161 ms). The second of those
+figures was the memory case's requests added together, which the eval now counts one by one.
+
+**Also observed live:**
+
+- 7 of 7 questions the documents cannot answer returned the "not found" message with no citations
+- Memory recalled a preference in a new session
+- Cohere Rerank returned scores, and the anomaly model trained on 55 eval rows and scored requests in Lambda
+- The first request to a new Lambda instance and session took about 8.7s; a warm Lambda with a new session about 3.5s
+- `docs/` was publicly readable; the model, code package and telemetry prefixes returned 403
+- The code update steps the CI deploy job runs worked (with administrator credentials, not the CI role)
+- Teardown destroyed all 31 resources and left the account as it was found
+
+**Not verified:**
+
+- **A from-scratch deployment of the final code.** Fixes found during testing were applied to the running
+  stack. In particular, the wait for the search index to fill has not been exercised on an empty index
+- A brand-new AWS account, a region other than us-east-1, or deploying with a least-privilege IAM principal
+- The GitHub Actions workflows themselves, including the CI role's permissions
+- Deploying with memory disabled, or with `enable_firehose=true` (the disabled-memory case is only planned
+  against mocked providers)
+- Load, concurrency and actual cost
+- Protected mode, whose code this port did not change. Its one live run (see below) predates the port
+
+Offline, the unit tests, `terraform validate` and a plan against mocked providers
+(`terraform -chdir=terraform test`) run without an AWS account.
+
 ## What it deploys
 
 | Resource | Purpose |
 |---|---|
-| S3 Bucket | Stores document corpus (public read for citation links) |
+| S3 Bucket | Stores the document corpus (`docs/` is public-read for citation links), code packages, model and telemetry |
 | Bedrock Knowledge Base | RAG — chunks, embeds, and indexes documents; retrieves relevant passages |
 | OpenSearch Serverless | Vector store (k-NN index, 1024-dim) backing the Knowledge Base |
-| Bedrock Agent (Amazon Nova Lite) | Synthesizes answers from retrieved passages |
-| Bedrock Agents Classic Memory (optional) | Session-summary memory scoped by `memoryId` for user preferences and conversation continuity |
+| AgentCore Runtime | Runs the agent in `src/agent` ([Strands Agents](https://strandsagents.com) + Amazon Nova Lite), deployed as a code package, no container |
+| AgentCore Memory (optional) | Session summaries scoped by `memoryId` for user preferences and conversation continuity |
 | Lambda Function + URL | Public HTTP endpoint for invoking the agent |
 | AWS Budgets | Monthly cost alert at $50 |
 | GitHub OIDC | Secretless GitHub Actions auth |
@@ -35,13 +87,13 @@ $ curl -X POST https://<lambda-url> \
 User question (HTTP POST to Lambda URL)
      │
      ▼
-Lambda (handler.py)
-     │  bedrock:InvokeAgent
-     │  optional memoryId/endSession
+Lambda (handler.py): validates input, reranks, scores anomalies, logs telemetry
+     │  bedrock-agentcore:InvokeAgentRuntime   (one Runtime session per sessionId + memoryId)
      ▼
-Bedrock Agent (Amazon Nova Lite)
-     │  ├─ optional SESSION_SUMMARY memory for user/session continuity
-     │  └─ retrieves source-of-truth procedure facts from Knowledge Base
+AgentCore Runtime (src/agent)
+     │  ├─ optional: recall session summaries from AgentCore Memory, save each turn
+     │  ├─ bedrock:Retrieve on the question, before the model is called
+     │  └─ Strands agent (Nova Lite) may search again, marks passages it used as [n]
      ▼
 Bedrock Knowledge Base
      │  Titan Embed Text v2 (1024-dim) → OpenSearch Serverless
@@ -50,12 +102,30 @@ Bedrock Knowledge Base
 S3 Bucket  (docs/ prefix · public read · HTTPS citation links)
 ```
 
+### Why a code-defined agent and not the AgentCore managed harness
+
+AWS recommends the [managed harness](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/harness.html)
+as the closest match to Agents Classic unless you need to own the loop. This template does: it builds
+citation links from the retrieved passages, and the reranker and anomaly detector need those passages and
+their scores on every request.
+
+### How citations work
+
+The model marks the passages it used as `[n]`; the agent replaces the markers with links built from the
+retrieval results, so a link can never come from model output. An answer with no markers carries no sources,
+and a refusal, however the model words it, is returned as the standard "not found" message.
+
 ## Prerequisites
 
 - [AWS CLI v2](https://aws.amazon.com/cli/) — `brew install awscli`
-- [Terraform](https://developer.hashicorp.com/terraform/install) ≥ 1.5 — `brew install hashicorp/tap/terraform`
-- Python 3 — for the OpenSearch index bootstrap script
-- AWS account authenticated: `aws configure sso` or `aws configure`
+- [Terraform](https://developer.hashicorp.com/terraform/install) ≥ 1.5 (≥ 1.7 for `terraform test`) — `brew install hashicorp/tap/terraform`
+- Python 3.12 or newer
+- AWS account authenticated: `aws configure sso` or `aws configure`, in a region with AgentCore
+
+**Cost:** the OpenSearch Serverless collection bills by the hour even when idle, and AWS applies a
+[minimum capacity](https://aws.amazon.com/opensearch-service/pricing/) to it. Expect this to run to
+hundreds of US dollars a month if left up, far above the $50 budget alert. Run teardown after testing.
+AgentCore and Bedrock are billed by usage.
 
 ## Quick start
 
@@ -72,9 +142,9 @@ account_id  = "$(aws sts get-caller-identity --query Account --output text)"
 github_repo = "your-org/your-repo"
 alert_email = "you@example.com"
 region      = "us-east-1"
-env_name    = "search-agent"
+env_name    = "search-agent"   # 25 characters at most
 
-# Optional Bedrock Agents Classic memory
+# Optional AgentCore Memory
 enable_agent_memory   = false
 memory_retention_days = 30
 memory_default_id_mode = "explicit"
@@ -101,7 +171,7 @@ curl -X POST https://<lambda-url> \
 bash scripts/teardown.sh
 ```
 
-Runs `terraform destroy` — removes all AWS resources. The OpenSearch collection takes ~2 min to delete.
+Runs `terraform destroy`, then deletes the CloudWatch log groups that AgentCore Runtime creates on its own.
 
 ## Adding your documents
 
@@ -118,7 +188,9 @@ Re-run `bash scripts/provision.sh` to sync new docs and re-index.
 
 ## Memory layer
 
-Memory is optional and disabled by default. When enabled, Terraform configures Bedrock Agents Classic `SESSION_SUMMARY` memory on the agent and Lambda can pass a scoped `memoryId` plus `endSession` to `InvokeAgent`.
+Memory is optional and disabled by default. When enabled, Terraform creates an AgentCore Memory with a
+session-summary strategy. The agent saves each question and answer as an event, AgentCore summarizes them
+in the background, and on later requests the agent searches that `memoryId`'s summaries.
 
 RAG and memory stay separate by design:
 
@@ -127,14 +199,29 @@ RAG and memory stay separate by design:
 | Knowledge Base / RAG | Manufacturing procedures, safety requirements, quality standards, troubleshooting facts, cited answers | User preferences or cross-session conversation continuity |
 | Agent memory | User/session preferences, prior conversation context, summaries under the same `memoryId` | Source-of-truth procedure answers or uncited manufacturing facts |
 
+Turns within one `sessionId` are remembered with or without this option: they are held in the session's
+Runtime microVM and lost after 10 minutes idle, the same window as the Classic template.
+
+### Differences from Agents Classic memory
+
+| Classic | Now |
+|---|---|
+| `endSession: true` triggered the summary | No trigger exists or is needed; summaries are produced automatically. `endSession` only clears the in-session conversation |
+| `storage_days` deleted summaries (1-365) | `memory_retention_days` (7-365) expires raw events. Summaries are **not** deleted by age; the agent ignores older ones, and teardown deletes the memory |
+| Summaries loaded by Bedrock | The agent retrieves the 5 most relevant summaries for each question |
+| Existing Classic summaries | Not migrated |
+
+`memoryId` is not authentication: anyone who can call the public Lambda URL and knows a `memoryId` can read
+what it remembers, as with the Classic template. Put your own sign-in in front before storing anything private.
+
 ### Configuration
 
 Terraform variables:
 
 | Variable | Default | Description |
 |---|---:|---|
-| `enable_agent_memory` | `false` | Adds Bedrock Agents Classic session-summary memory when true. |
-| `memory_retention_days` | `30` | Retains summaries for 1-365 days. |
+| `enable_agent_memory` | `false` | Creates AgentCore Memory with a session-summary strategy. |
+| `memory_retention_days` | `30` | 7-365 days. See the table above. |
 | `memory_default_id_mode` | `explicit` | Controls Lambda behavior when a request omits `memoryId`: `explicit` uses only a supplied `memoryId`; `user` derives `user:<userId>`; `session` derives `session:<sessionId>`. |
 
 The provision script accepts the same values as environment variables:
@@ -154,8 +241,7 @@ curl -X POST https://<lambda-url> \
   -d '{
     "message": "For future reference, my preferred handoff format is a short safety-first bullet list.",
     "sessionId": "session-001",
-    "memoryId": "user-123",
-    "endSession": true
+    "memoryId": "user-123"
   }'
 ```
 
@@ -171,7 +257,7 @@ curl -X POST https://<lambda-url> \
   }'
 ```
 
-Bedrock summarizes memory asynchronously after a session is ended or idle timeout elapses. The memory eval waits and retries recall because summaries may not be immediately available.
+Summaries are asynchronous, so the memory eval waits and retries recall.
 
 ### Memory eval
 
@@ -181,9 +267,24 @@ Bedrock summarizes memory asynchronously after a session is ended or idle timeou
 MEMORY_EVAL_ENABLED=true bash scripts/eval.sh
 ```
 
-### Bedrock Agents Classic and AgentCore
+## Moving from the Bedrock Agents Classic version
 
-This template uses Bedrock Agents Classic because it already deploys `aws_bedrockagent_agent`, Knowledge Bases, and `bedrock-agent-runtime:InvokeAgent`. AWS now describes Bedrock Agents as **Bedrock Agents Classic** and points new forward-looking agent development toward **Amazon Bedrock AgentCore**. Existing Classic customers can continue using Classic memory, but new templates should evaluate AgentCore memory/session primitives when moving off Classic.
+Tear the old deployment down **from the commit you deployed it with**, then provision from this one. An
+in-place `terraform apply` is not supported.
+
+| Agents Classic | This template |
+|---|---|
+| `aws_bedrockagent_agent`, `InvokeAgent` | AgentCore Runtime, `InvokeAgentRuntime` |
+| Knowledge base association | `bedrock:Retrieve` from the agent code; the Knowledge Base is unchanged |
+| Agent instruction | System prompt in `src/agent/rag.py` |
+| Agent alias `live` | The Runtime's `DEFAULT` endpoint, which always serves the newest version |
+| Session-summary memory | AgentCore Memory (see differences above) |
+| Agent trace in the console | **Not replaced.** OpenTelemetry tracing is not set up; you have CloudWatch logs and the telemetry below |
+
+The HTTP request and response are compatible; responses add `retrieval`.
+
+Versions before this one left a Lambda log group behind after teardown. If you deployed with the same
+`env_name`, delete `/aws/lambda/<env_name>-invoke` before provisioning.
 
 ## Protected mode (per-user document access)
 
@@ -216,31 +317,43 @@ encryption, ACL changes apply after a sync (AWS: "a few minutes"; one tiny live 
 
 ## GitHub Actions CI/CD
 
-`provision.sh` sets all required repo variables automatically if `gh` is authenticated. To set them manually:
+Set `GITHUB_REPO=owner/repo` (or `github_repo` in `terraform.tfvars`) to create an OIDC role that only that
+repository can assume. `provision.sh` then sets the secrets and variables if `gh` is authenticated. To set
+them manually:
 
 ```bash
-gh variable set AWS_ROLE_ARN       --body "$(terraform -chdir=terraform output -raw github_actions_role_arn)"
-gh variable set AWS_REGION         --body "us-east-1"
-gh variable set DOCS_BUCKET        --body "$(terraform -chdir=terraform output -raw docs_bucket)"
-gh variable set KNOWLEDGE_BASE_ID  --body "$(terraform -chdir=terraform output -raw knowledge_base_id)"
-gh variable set DATA_SOURCE_ID     --body "$(terraform -chdir=terraform output -raw data_source_id)"
-gh variable set LAMBDA_URL         --body "$(terraform -chdir=terraform output -raw lambda_url)"
-```
-
-Then activate the workflows by copying them into `.github/workflows/`:
-
-```bash
-cp workflows/*.yml .github/workflows/
-git add .github/workflows/ && git commit -m "Activate CI workflows" && git push
+gh secret set AWS_ROLE_ARN        --body "$(terraform -chdir=terraform output -raw github_actions_role_arn)"
+gh secret set DOCS_BUCKET         --body "$(terraform -chdir=terraform output -raw docs_bucket)"
+gh secret set KNOWLEDGE_BASE_ID   --body "$(terraform -chdir=terraform output -raw knowledge_base_id)"
+gh secret set DATA_SOURCE_ID      --body "$(terraform -chdir=terraform output -raw data_source_id)"
+gh variable set AWS_REGION        --body "us-east-1"
+gh variable set ENV_NAME          --body "search-agent"
+gh variable set AGENT_RUNTIME_ID  --body "$(terraform -chdir=terraform output -raw agent_runtime_id)"
+gh variable set LAMBDA_URL        --body "$(terraform -chdir=terraform output -raw lambda_url)"
 ```
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `ingest-docs.yml` | Push to `docs/` | Syncs docs to S3 and re-indexes the Knowledge Base |
-| `deploy-agent.yml` | Push to `src/` | Redeploys the Lambda handler |
-| `run-evals.yml` | Push to `src/` or `tests/`, weekly | Runs the 12-case eval suite via Nova Pro judge; fails CI if metrics drop below threshold |
+| `.github/workflows/test.yml` | Push to `main`, pull requests | Unit tests, `terraform fmt`, `validate` and the mocked plan. No AWS account |
+| `.github/workflows/deploy.yml` | Push to `main` | Syncs `docs/`, re-indexes, updates the agent and Lambda code. Skipped until `AGENT_RUNTIME_ID` is set |
+| `.github/workflows/retrain-observability.yml` | Weekly | Retrains the anomaly model from telemetry in S3 |
+| `workflows/run-evals.yml` | Push to `src/` or `tests/`, weekly | Runs the eval suite with the Nova Pro judge. Copy into `.github/workflows/` to activate |
 
-No AWS credentials stored as secrets — all auth via OIDC.
+No AWS access keys are stored; auth is OIDC.
+
+To run the offline tests locally:
+
+```bash
+python3 -m venv .venv
+```
+
+```bash
+.venv/bin/pip install -r tests/requirements.txt
+```
+
+```bash
+.venv/bin/python -m unittest discover -s tests
+```
 
 ## Running Evaluations Locally
 
@@ -283,12 +396,12 @@ bash scripts/eval.sh
 |---|---|---|---|
 | Provision | `bash scripts/provision.sh` | `bash scripts/provision.sh` | `azd up` |
 | LLM | Amazon Nova Lite (Bedrock) | Gemini 3.5 Flash (Vertex AI) | GPT-5 (Azure AI Foundry) |
-| Agent runtime | Bedrock Agents (managed) | Google ADK + Cloud Run | Foundry hosted agent |
+| Agent runtime | Bedrock AgentCore Runtime + Strands Agents | Google ADK + Cloud Run | Foundry hosted agent |
 | RAG | Bedrock Knowledge Bases | Vertex AI Search Enterprise | Azure AI Search |
 | Vector store | OpenSearch Serverless | Vertex AI Search (built-in) | Azure AI Search (built-in) |
 | CI auth | GitHub OIDC | Workload Identity Federation | Azure OIDC (federated credentials) |
 | Eval judge | Amazon Nova Pro | Gemini 3.5 Flash | GPT-5 |
-| Memory | Bedrock Agents Classic session-summary memory (optional) | ADK session/user state; optional Agent Engine Memory Bank path | Foundry Memory Store (preview) |
+| Memory | AgentCore Memory session summaries (optional) | ADK session/user state; optional Agent Engine Memory Bank path | Foundry Memory Store (preview) |
 | Protected mode | `KB_ACCESS_MODE=protected` | `KB_ACCESS_MODE=protected` (Preview) | `KB_ACCESS_MODE=purview` (preview) |
 | Protection mechanism | Managed Knowledge Base document ACLs (user emails) | Agent Search document ACLs | Purview sensitivity labels via Foundry IQ |
 | Who proves the user | Your backend: API Gateway JWT authorizer (Cognito). Bedrock trusts the email it is given | The user's own Google token, checked by Agent Search | The user's delegated token, checked by Azure AI Search |
@@ -300,6 +413,9 @@ These are hard-won lessons from live provisioning — save yourself the debuggin
 
 | Error | Cause | Fix |
 |---|---|---|
+| `Bedrock Agents is in Maintenance Mode` | You are running the old Classic version of this template | Use the current version, which uses AgentCore |
+| `ResourceAlreadyExistsException` for the log group | An older version's `/aws/lambda/<env_name>-invoke` log group is still there | Delete it, then provision again |
+| Early eval questions answer "not found" | The ingestion job reports complete before the index is searchable | `provision.sh` waits 90s; re-run `scripts/eval.sh` if it still happens |
 | `no such index [bedrock-kb-index]` | Bedrock does NOT auto-create the OpenSearch index | `provision.sh` pre-creates it via the OpenSearch HTTP API before the KB is created |
 | `Query vector has invalid dimension: 1024. Dimension should be: 1536` | Wrong vector dimension in index mapping | Titan Embed **v2** outputs 1024 dims. 1536 is v1. Index must match. |
 | `403 Forbidden` on OpenSearch index creation | Manual SigV4 signing via botocore/http.client has header conflicts | Use `opensearch-py`'s `AWSV4SignerAuth` — it handles signing correctly |
@@ -307,14 +423,14 @@ These are hard-won lessons from live provisioning — save yourself the debuggin
 | `resourceNotFoundException` — model not found | Anthropic Claude models require submitting a use case form on new accounts | Template uses **Amazon Nova Lite** — no form required |
 | `on-demand throughput isn't supported` | Newer Claude models require inference profiles (`us.` prefix), not on-demand IDs | Use `us.anthropic.claude-*` or switch to Amazon Nova models |
 | KB `403 Forbidden` during creation | KB IAM role missing `aoss:APIAccessAll` on collection ARN | Added to `aws_iam_role_policy.kb_s3` |
-| `AccessDeniedException` on Lambda | IAM policy scoped to specific alias ARN; alias changed | Policy now uses wildcard: `agent-alias/{agent-id}/*` |
+| `AccessDeniedException` on `InvokeAgentRuntime` | The policy must cover the runtime **and** its endpoint | Both ARNs are in `terraform/lambda.tf` |
 | OpenSearch collection takes time | Access policies take 60s+ to propagate after collection creation | `time_sleep` resource waits 60s before creating the Knowledge Base |
 
 ---
 
 ## ML Observability
 
-Beyond pass/fail eval scores, this template ships a production-ready ML observability layer that runs alongside the Bedrock Agent and learns what "healthy" looks like for your specific document corpus.
+Beyond pass/fail eval scores, this template ships an ML observability layer that runs alongside the agent and learns what "healthy" looks like for your specific document corpus.
 
 ### Architecture
 
@@ -324,7 +440,7 @@ Request
   ▼
 Lambda Handler
   │
-  ├── Bedrock Agent  ──→  Knowledge Base (RAG)
+  ├── AgentCore agent ──→ Knowledge Base (RAG)
   │                           │
   │                           ↓ retrieved chunks
   │
@@ -356,7 +472,11 @@ The `provision.sh` script:
 2. Trains IsolationForest on those rows and uploads `models/iforest.pkl` to S3
 3. Lambda loads the model on next cold start (module-level singleton)
 
-The GitHub Actions workflow (`.github/workflows/retrain-observability.yml`) retrains weekly on the last 30 days of production traffic.
+The GitHub Actions workflow (`.github/workflows/retrain-observability.yml`) retrains weekly on the last 30 days of telemetry in S3.
+
+The model is trained on the six retrieval features the Lambda computes per request (the first six numeric
+fields below). Today only eval runs write telemetry that the trainer can read: live requests are logged to
+CloudWatch, and the optional Firehose export (`enable_firehose`) writes a format the trainer does not parse yet.
 
 ### Anomaly Detection Schema
 
@@ -370,13 +490,13 @@ Telemetry rows written to S3 (via CloudWatch → Firehose):
 | `retrieval_score_entropy` | float | Entropy of score distribution |
 | `chunk_count` | int | Number of chunks retrieved |
 | `reranker_score_mean` | float | Mean Bedrock Rerank score |
-| `search_latency_ms` | float | End-to-end retrieval latency |
+| `search_latency_ms` | float | Time the agent invocation took, retrieval and model included |
 | `memory_enabled` | bool | Whether Lambda memory handling was enabled for the request |
 | `memory_id_present` | bool | Whether a `memoryId` was sent to Bedrock |
-| `memory_read_count` | int | Request-level count for memory-backed recall attempts |
-| `memory_write_count` | int | Request-level count for ended sessions that request memory summarization |
-| `memory_summary_count` | int | Request-level count for summary creation requests (`endSession=true`) |
-| `memory_latency_ms` | float | End-to-end `InvokeAgent` latency for memory-backed requests; Bedrock does not expose a separate memory latency |
+| `memory_read_count` | int | 1 when the request had a `memoryId` to recall from |
+| `memory_write_count` | int | 1 when the turn was saved to AgentCore Memory |
+| `memory_summary_count` | int | Number of summaries recalled into the prompt |
+| `memory_latency_ms` | float | Time the agent spent reading and writing memory |
 | `anomaly_score` | float | IForest score (negative = more anomalous) |
 | `is_anomaly` | bool | True if score below -0.1 threshold |
 
@@ -396,7 +516,7 @@ fields @timestamp, anomaly_score, is_anomaly
 
 The `.github/workflows/retrain-observability.yml` workflow triggers every Sunday 02:00 UTC:
 - Reads last 30 days of JSONL telemetry from S3
-- Retrains IsolationForest on production distribution
+- Retrains IsolationForest on it
 - Uploads new `models/iforest.pkl` → Lambda picks up on next cold start
 
 To trigger manually:

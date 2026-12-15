@@ -37,7 +37,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install observability dependencies
-        run: pip install -q scikit-learn numpy boto3 requests
+        run: pip install -q -r src/lambda/requirements.txt boto3 requests
 
       - name: Retrain IsolationForest
         env:

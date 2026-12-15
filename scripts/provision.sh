@@ -21,6 +21,8 @@ echo "► Checking prerequisites..."
 command -v aws       >/dev/null || { echo "ERROR: aws CLI not found. Install from https://aws.amazon.com/cli/"; exit 1; }
 command -v terraform >/dev/null || { echo "ERROR: terraform not found. brew install hashicorp/tap/terraform"; exit 1; }
 command -v python3   >/dev/null || { echo "ERROR: python3 not found."; exit 1; }
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' \
+  || { echo "ERROR: Python 3.12 or newer is required (python3 is $(python3 --version))."; exit 1; }
 aws sts get-caller-identity --query Account --output text >/dev/null \
   || { echo "ERROR: Not authenticated. Run: aws configure sso OR aws configure"; exit 1; }
 
@@ -29,7 +31,11 @@ echo "┌───────────────────────�
 echo ""
 
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-TF_VARS="-var=region=${REGION} -var=env_name=${ENV_NAME} -var=account_id=${ACCOUNT_ID} -var=github_repo=${GITHUB_REPO:-Metafiziks/aws-bedrock-agent} -var=alert_email=${ALERT_EMAIL:-} -var=enable_agent_memory=${ENABLE_AGENT_MEMORY} -var=memory_retention_days=${MEMORY_RETENTION_DAYS} -var=memory_default_id_mode=${MEMORY_DEFAULT_ID_MODE}"
+TF_VARS="-var=region=${REGION} -var=env_name=${ENV_NAME} -var=account_id=${ACCOUNT_ID} -var=enable_agent_memory=${ENABLE_AGENT_MEMORY} -var=memory_retention_days=${MEMORY_RETENTION_DAYS} -var=memory_default_id_mode=${MEMORY_DEFAULT_ID_MODE}"
+# Passed only when set, so terraform.tfvars is not overridden. github_repo grants that
+# repository's Actions a role in this account: never default it to someone else's.
+[[ -n "${GITHUB_REPO:-}" ]] && TF_VARS="${TF_VARS} -var=github_repo=${GITHUB_REPO}"
+[[ -n "${ALERT_EMAIL:-}" ]] && TF_VARS="${TF_VARS} -var=alert_email=${ALERT_EMAIL}"
 
 # --- Purge stale non-count Firehose state entries (pre-conditional-refactor) ---
 terraform -chdir=terraform init -upgrade -input=false -reconfigure -no-color >/dev/null 2>&1 || true
@@ -61,35 +67,12 @@ COLLECTION_ENDPOINT="${COLLECTION_ENDPOINT}" AWS_REGION="${REGION}" \
   /tmp/aoss-venv/bin/python3 scripts/create_os_index.py
 echo ""
 
-# --- Build Lambda deployment package (with numpy + scikit-learn for IForest) ---
-# Must use --platform manylinux2014_x86_64 so wheels are Linux x86_64 compatible
-# (Lambda runs on Amazon Linux; wheels built on macOS/arm64 will fail to import)
-echo "► Building Lambda package (Linux x86_64 wheels)..."
-LAMBDA_BUILD="$(pwd)/terraform/lambda_build"
-rm -rf "${LAMBDA_BUILD}" && mkdir -p "${LAMBDA_BUILD}"
-python3 -m pip install \
-  --platform manylinux2014_x86_64 \
-  --target "${LAMBDA_BUILD}" \
-  --implementation cp \
-  --python-version 3.12 \
-  --only-binary :all: \
-  --no-cache-dir \
-  --no-compile \
-  -q \
-  -r src/lambda/requirements.txt
-find "${LAMBDA_BUILD}" -type d \( -name tests -o -name test -o -name __pycache__ -o -name doc -o -name docs \) -prune -exec rm -rf {} +
-find "${LAMBDA_BUILD}" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
-cp src/lambda/handler.py src/lambda/iforest_scorer.py src/lambda/cloudwatch_sink.py "${LAMBDA_BUILD}/"
-LAMBDA_BUILD_KB=$(du -sk "${LAMBDA_BUILD}" | cut -f1)
-if (( LAMBDA_BUILD_KB >= 256000 )); then
-  echo "ERROR: Lambda package unzipped size is ${LAMBDA_BUILD_KB} KiB; AWS limit is 250 MiB."
-  exit 1
-fi
-echo "  ✓ Lambda package ready ($(du -sh "${LAMBDA_BUILD}" | cut -f1))"
+# --- Build the Lambda and agent deployment packages ---
+bash scripts/build_packages.sh
 echo ""
 
 # --- Stage 2: Full apply (KB, Agent, Lambda, etc.) ---
-echo "► Stage 2: Provisioning Knowledge Base, Agent, and Lambda..."
+echo "► Stage 2: Provisioning Knowledge Base, AgentCore Runtime, and Lambda..."
 terraform -chdir=terraform apply -auto-approve -input=false ${TF_VARS}
 echo "  ✓ Infrastructure ready"
 echo "  Memory enabled: ${ENABLE_AGENT_MEMORY} (retention=${MEMORY_RETENTION_DAYS}d, default_id_mode=${MEMORY_DEFAULT_ID_MODE})"
@@ -127,17 +110,20 @@ while true; do
   [[ "$STATUS" == "FAILED" ]]   && { echo "ERROR: Ingestion failed"; exit 1; }
   sleep 10
 done
+# COMPLETE means written, not yet searchable: OpenSearch Serverless refreshes behind it,
+# and evals run too early retrieve only some of the documents.
+echo "  Waiting 90s for the index to become searchable..."
+sleep 90
 echo "  ✓ Knowledge Base indexed"
 echo ""
 
 LAMBDA_URL=$(terraform -chdir=terraform output -raw lambda_url)
-AGENT_ID=$(terraform -chdir=terraform output -raw agent_id)
-AGENT_ALIAS=$(terraform -chdir=terraform output -raw agent_alias_id)
+AGENT_RUNTIME_ID=$(terraform -chdir=terraform output -raw agent_runtime_id)
 
 echo "=== Provision Complete ==="
 echo "  Bucket        : s3://${BUCKET}"
 echo "  Knowledge Base : ${KB_ID}"
-echo "  Agent ID      : ${AGENT_ID}"
+echo "  Agent runtime : ${AGENT_RUNTIME_ID}"
 echo "  Lambda URL    : ${LAMBDA_URL}"
 echo ""
 echo "► Test your agent:"
@@ -160,11 +146,13 @@ echo ""
 # Ensure eval dependencies are present in the venv
 "${VENV_DIR}/bin/pip" install requests boto3 -q
 
+# A failed quality gate is reported at the end; it must not skip the rest of the setup
+EVAL_STATUS=0
 LAMBDA_URL="${LAMBDA_URL}" \
 AWS_REGION="${REGION}" \
 MEMORY_EVAL_ENABLED="${ENABLE_AGENT_MEMORY}" \
 "${VENV_DIR}/bin/python3" "${SCRIPT_DIR}/run_evals.py" \
-  --output "${SCRIPT_DIR}/../eval_results.json"
+  --output "${SCRIPT_DIR}/../eval_results.json" || EVAL_STATUS=$?
 echo ""
 
 # --- Bootstrap IsolationForest with 5× eval baseline runs ---
@@ -188,7 +176,8 @@ echo ""
 
 # Train IsolationForest on baseline telemetry
 echo "► Training IsolationForest anomaly model..."
-"${VENV_DIR}/bin/pip" install scikit-learn numpy -q
+# Same scikit-learn as the Lambda, which unpickles this model
+"${VENV_DIR}/bin/pip" install -r "${SCRIPT_DIR}/../src/lambda/requirements.txt" -q
 S3_MODEL_BUCKET="${S3_MODEL_BUCKET}" \
 S3_MODEL_KEY="models/iforest.pkl" \
 S3_TELEMETRY_PREFIX="${S3_TELEMETRY_PREFIX}" \
@@ -205,13 +194,15 @@ if command -v gh &>/dev/null && gh auth status &>/dev/null 2>&1; then
   KB_ID_OUT=$(terraform -chdir=terraform output -raw knowledge_base_id)
   DS_ID_OUT=$(terraform -chdir=terraform output -raw data_source_id)
 
-  gh variable set AWS_ROLE_ARN        --body "${ROLE_ARN}"
-  gh variable set AWS_REGION          --body "${REGION}"
-  gh variable set DOCS_BUCKET         --body "${BUCKET}"
-  gh variable set KNOWLEDGE_BASE_ID   --body "${KB_ID_OUT}"
-  gh variable set DATA_SOURCE_ID      --body "${DS_ID_OUT}"
-  gh variable set LAMBDA_URL          --body "${LAMBDA_URL}"
-  echo "  ✓ Repo variables set"
+  gh secret set AWS_ROLE_ARN        --body "${ROLE_ARN}"
+  gh secret set DOCS_BUCKET         --body "${BUCKET}"
+  gh secret set KNOWLEDGE_BASE_ID   --body "${KB_ID_OUT}"
+  gh secret set DATA_SOURCE_ID      --body "${DS_ID_OUT}"
+  gh variable set AWS_REGION        --body "${REGION}"
+  gh variable set ENV_NAME          --body "${ENV_NAME}"
+  gh variable set AGENT_RUNTIME_ID  --body "${AGENT_RUNTIME_ID}"
+  gh variable set LAMBDA_URL        --body "${LAMBDA_URL}"
+  echo "  ✓ Repo secrets and variables set"
   echo ""
   echo "► To activate GitHub Actions workflows, copy them to .github/workflows/:"
   echo "  cp workflows/*.yml .github/workflows/"
@@ -219,11 +210,18 @@ if command -v gh &>/dev/null && gh auth status &>/dev/null 2>&1; then
 else
   echo "► Skipping GitHub Actions variable setup (gh CLI not authenticated)"
   echo "  To wire up CI manually, run:"
-  echo "    gh variable set AWS_ROLE_ARN       --body \"\$(terraform -chdir=terraform output -raw github_actions_role_arn)\""
-  echo "    gh variable set AWS_REGION         --body \"${REGION}\""
-  echo "    gh variable set DOCS_BUCKET        --body \"${BUCKET}\""
-  echo "    gh variable set KNOWLEDGE_BASE_ID  --body \"\$(terraform -chdir=terraform output -raw knowledge_base_id)\""
-  echo "    gh variable set DATA_SOURCE_ID     --body \"\$(terraform -chdir=terraform output -raw data_source_id)\""
-  echo "    gh variable set LAMBDA_URL         --body \"${LAMBDA_URL}\""
+  echo "    gh secret set AWS_ROLE_ARN        --body \"\$(terraform -chdir=terraform output -raw github_actions_role_arn)\""
+  echo "    gh secret set DOCS_BUCKET         --body \"${BUCKET}\""
+  echo "    gh secret set KNOWLEDGE_BASE_ID   --body \"\$(terraform -chdir=terraform output -raw knowledge_base_id)\""
+  echo "    gh secret set DATA_SOURCE_ID      --body \"\$(terraform -chdir=terraform output -raw data_source_id)\""
+  echo "    gh variable set AWS_REGION        --body \"${REGION}\""
+  echo "    gh variable set ENV_NAME          --body \"${ENV_NAME}\""
+  echo "    gh variable set AGENT_RUNTIME_ID  --body \"${AGENT_RUNTIME_ID}\""
+  echo "    gh variable set LAMBDA_URL        --body \"${LAMBDA_URL}\""
 fi
 echo ""
+
+if [[ "${EVAL_STATUS}" -ne 0 ]]; then
+  echo "✗ Provisioned, but the evaluation gate failed. See eval_results.json." >&2
+  exit "${EVAL_STATUS}"
+fi

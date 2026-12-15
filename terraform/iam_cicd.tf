@@ -39,16 +39,36 @@ resource "aws_iam_role_policy" "github_actions" {
   role = aws_iam_role.github_actions.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect = "Allow"
-      Action = [
-        "s3:*",
-        "bedrock:*",
-        "lambda:UpdateFunctionCode",
-        "lambda:UpdateFunctionConfiguration",
-        "iam:PassRole",
-      ]
-      Resource = "*"
-    }]
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "s3:*",
+          "bedrock:*",
+          "lambda:GetFunction",
+          "lambda:GetFunctionConfiguration",
+          "lambda:UpdateFunctionCode",
+          "lambda:UpdateFunctionConfiguration",
+        ]
+        Resource = "*"
+      },
+      {
+        Sid    = "DeployAgentRuntime"
+        Effect = "Allow"
+        Action = ["bedrock-agentcore:GetAgentRuntime", "bedrock-agentcore:UpdateAgentRuntime"]
+        Resource = [
+          aws_bedrockagentcore_agent_runtime.search.agent_runtime_arn,
+          "${aws_bedrockagentcore_agent_runtime.search.agent_runtime_arn}/*",
+        ]
+      },
+      {
+        # Only the runtime's own role: passing any role to a runtime would run CI code with it
+        Sid       = "PassAgentRuntimeRole"
+        Effect    = "Allow"
+        Action    = "iam:PassRole"
+        Resource  = aws_iam_role.agent_runtime.arn
+        Condition = { StringEquals = { "iam:PassedToService" = "bedrock-agentcore.amazonaws.com" } }
+      },
+    ]
   })
 }
